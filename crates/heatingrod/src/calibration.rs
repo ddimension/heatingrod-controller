@@ -143,7 +143,9 @@ impl CalibrationManager {
                 return;
             }
         };
-        if let Err(e) = std::fs::write(&self.file_path, raw) {
+        // Temp file + rename: a crash mid-write must not truncate the curve.
+        let tmp = format!("{}.tmp", self.file_path);
+        if let Err(e) = std::fs::write(&tmp, raw).and_then(|()| std::fs::rename(&tmp, &self.file_path)) {
             tracing::error!("Failed to save calibration: {e}");
         }
     }

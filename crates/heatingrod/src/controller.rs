@@ -66,7 +66,19 @@ pub struct Controller {
     /// wiring drains the climate command queue here so scheduler commands
     /// are applied between steps instead of waiting out the whole sweep.
     pub calibration_hook: Option<Box<dyn FnMut(&mut Controller)>>,
+    /// No new sweep before this time (set after an aborted sweep, so an
+    /// unstable sky does not replace heating by endless sweep attempts).
+    pub next_sweep_ts: f64,
+    /// Last manual switch state seen, for change logging.
+    pub switch_state: Option<String>,
 }
+
+/// HA pushes entity states only on CHANGE, so the last known switch state
+/// stays valid until HA reports another one. A short freshness limit would
+/// silently drop an "off" and resume heating.
+const SWITCH_MAX_AGE: f64 = 10.0 * 365.0 * 86400.0;
+/// Pause after an aborted calibration sweep.
+const SWEEP_RETRY_SECS: f64 = 600.0;
 
 /// EWMA alpha for the thyristor burst pattern (Python `_POWER_ALPHA`).
 const POWER_ALPHA: f64 = 0.033;
@@ -107,6 +119,8 @@ impl Controller {
             co2_start_energy: None,
             stop_flag: None,
             calibration_hook: None,
+            next_sweep_ts: 0.0,
+            switch_state: None,
         }
     }
 
@@ -136,6 +150,79 @@ impl Controller {
         true
     }
 
+    /// Manual switch in HA. Unknown/unavailable counts as "not off".
+    fn manual_switch_off(&mut self, io: &dyn ControllerIo) -> bool {
+        let state = io.ha_state(&self.config.ha_entities.heatingrod_switch, SWITCH_MAX_AGE);
+        if state != self.switch_state {
+            tracing::info!(
+                "Heizstab Schalter (HA): {} → {}",
+                self.switch_state.as_deref().unwrap_or("n/a"),
+                state.as_deref().unwrap_or("n/a")
+            );
+            self.switch_state = state;
+        }
+        self.switch_state.as_deref() == Some("off")
+    }
+
+    /// Hold one sweep step and return the mean rod power over its second
+    /// half (several thyristor bursts). The sweep blocks the controller
+    /// thread, so the safety checks of `control_loop` run here every second.
+    fn calibration_step(
+        &mut self,
+        io: &mut dyn ControllerIo,
+        seconds: f64,
+        sleep: &mut dyn FnMut(f64),
+    ) -> Result<f64, String> {
+        let ctl = self.config.control.clone();
+        let ent = self.config.ha_entities.clone();
+        let max_age = ctl.sensor_max_age_seconds;
+        let (mut sum, mut n) = (0.0, 0u32);
+        let mut remaining = seconds;
+        loop {
+            let chunk = remaining.min(1.0);
+            if !self.calibration_sleep(chunk, sleep) {
+                return Err("shutdown requested".into());
+            }
+            remaining -= chunk;
+
+            if self.manual_switch_off(io) {
+                return Err("Heizstab Schalter is OFF".into());
+            }
+            match io.role_state(SensorRole::Grid, &ent.grid_power, max_age) {
+                None => return Err("no valid grid power reading".into()),
+                Some(g) if g > -ctl.power_limit_stop => {
+                    return Err(format!("insufficient surplus (grid={g:.0}W)"));
+                }
+                _ => {}
+            }
+            if let Some(t) = io.role_state(SensorRole::TankTemp, &ent.tank_top_temperature, max_age)
+                && t >= ctl.tank_temp_limit
+            {
+                return Err(format!("tank temperature {t:.1}°C at limit"));
+            }
+            let Some(power) = io.role_state(SensorRole::RodPower, &ent.heatingrod_power, max_age)
+            else {
+                return Err("heatingrod power sensor unavailable".into());
+            };
+            // Keeps overdraw counters and the HA power sensor alive; the
+            // regulation part returns early while `calibrating`.
+            self.on_ds100_power(io, power);
+            if remaining <= seconds / 2.0 {
+                sum += power;
+                n += 1;
+            }
+            if remaining <= 0.0 {
+                return Ok(sum / n as f64);
+            }
+        }
+    }
+
+    /// Highest voltage a sweep may use for the given surplus.
+    fn sweep_max_voltage(&self, surplus: f64) -> f64 {
+        let max = self.config.dac.max_voltage;
+        ((surplus / self.config.control.max_power_watts) * max).min(max)
+    }
+
     /// Python `emergency_shutdown`: DAC → 0V, heating off.
     pub fn emergency_shutdown(&mut self, reason: &str) {
         tracing::warn!("EMERGENCY SHUTDOWN: {reason}");
@@ -147,6 +234,11 @@ impl Controller {
     /// Set the Netz-Solltemperatur (clamped 0..grid_heat_max_setpoint).
     /// Returns the value actually applied.
     pub fn set_grid_heat_setpoint(&mut self, celsius: f64) -> f64 {
+        // NaN would survive clamp() and make state.json unreadable.
+        if !celsius.is_finite() {
+            tracing::warn!("Netz-Solltemperatur: ignoring invalid value {celsius}");
+            return self.grid_heat_setpoint;
+        }
         let sp = celsius.clamp(0.0, self.config.control.grid_heat_max_setpoint);
         if sp != self.grid_heat_setpoint {
             tracing::info!("Netz-Solltemperatur: {:.0}°C → {sp:.0}°C", self.grid_heat_setpoint);
@@ -216,9 +308,7 @@ impl Controller {
     pub fn control_loop(&mut self, io: &mut dyn ControllerIo, sleep: &mut dyn FnMut(f64)) {
         let cfg = self.config.clone();
 
-        // Manual switch in HA (freshness 120s like Python)
-        let switch_val = io.ha_state(&cfg.ha_entities.heatingrod_switch, 120.0);
-        if switch_val.as_deref() == Some("off") {
+        if self.manual_switch_off(io) {
             if self.heating_active {
                 self.stop_heating("Heizstab Schalter is OFF, shutting down");
             }
@@ -400,10 +490,15 @@ impl Controller {
             return;
         }
 
-        // Calibration mode (PV only — the sweep aborts on grid import)
+        // Calibration mode (PV only — the sweep aborts on grid import).
+        // Too little surplus for a sweep must not block heating: carry on
+        // with the old curve (incident 20./22.12.2026: a curve older than
+        // max_age_days kept the rod off at 1–3 kW surplus).
         if !grid_heat
-            && self.calibration.needs_recalibration()
             && surplus >= cfg.calibration.min_power_for_calibration
+            && self.sweep_max_voltage(surplus) >= cfg.calibration.min_sweep_voltage
+            && io.now() >= self.next_sweep_ts
+            && self.calibration.needs_recalibration()
         {
             let rod_fresh = io
                 .role_state(
@@ -430,6 +525,7 @@ impl Controller {
             }
             let init_voltage = init_voltage.unwrap().clamp(0.0, cfg.dac.max_voltage);
             self.power_ewma = 0.0;
+            self.internal_cutoff_since = 0.0;
             self.dac.set_voltage(init_voltage);
             self.settling = true;
             self.settle_start_ts = io.now();
@@ -587,8 +683,7 @@ impl Controller {
             return;
         }
         let cfg = self.config.clone();
-        let max_voltage = ((available_surplus / cfg.control.max_power_watts) * cfg.dac.max_voltage)
-            .min(cfg.dac.max_voltage);
+        let max_voltage = self.sweep_max_voltage(available_surplus);
         // A sweep that stays inside the thyristor dead band measures 0W at
         // every step and stores an all-zero curve (incident 2026-08-20).
         if max_voltage < cfg.calibration.min_sweep_voltage {
@@ -601,12 +696,15 @@ impl Controller {
         }
 
         self.calibrating = true;
+        self.power_ewma = 0.0;
+        self.internal_cutoff_since = 0.0;
         tracing::info!("Starting calibration with {available_surplus:.0}W available surplus");
 
         let voltages = self
             .calibration
             .get_calibration_voltages(cfg.calibration.steps, max_voltage);
 
+        let steps = voltages.len();
         let mut points: Vec<(f64, f64)> = Vec::new();
         for voltage in voltages {
             if !self.running {
@@ -617,11 +715,10 @@ impl Controller {
                 &cfg.ha_entities.grid_power,
                 cfg.control.sensor_max_age_seconds,
             );
-            let rod_now = if self.power_ewma > 0.0 { self.power_ewma } else { 0.0 };
             if grid.is_none() || grid.unwrap() > cfg.control.power_limit_stop {
                 tracing::warn!(
-                    "Calibration aborted: insufficient surplus (grid={:.0}W rod={rod_now:.0}W)",
-                    grid.unwrap_or(0.0)
+                    "Calibration aborted: insufficient surplus (grid={})",
+                    grid.map_or("n/a".into(), |g| format!("{g:.0}W"))
                 );
                 break;
             }
@@ -633,24 +730,14 @@ impl Controller {
                 cfg.calibration.step_duration
             );
 
-            if !self.calibration_sleep(cfg.calibration.step_duration, sleep) {
-                tracing::warn!("Calibration aborted: shutdown requested");
-                break;
-            }
-
-            // EWMA smoothed power (accounts for the burst pattern)
-            let actual = if self.power_ewma > 0.0 {
-                Some(self.power_ewma)
-            } else {
-                io.role_state(
-                    SensorRole::RodPower,
-                    &cfg.ha_entities.heatingrod_power,
-                    cfg.control.sensor_max_age_seconds,
-                )
+            let actual = match self.calibration_step(io, cfg.calibration.step_duration, sleep) {
+                Ok(p) => p,
+                Err(reason) => {
+                    tracing::warn!("Calibration aborted: {reason}");
+                    break;
+                }
             };
-            if let Some(actual) = actual
-                && actual >= 0.0
-            {
+            if actual >= 0.0 {
                 if voltage >= 3.0 && actual < cfg.control.internal_cutoff_power_threshold {
                     tracing::warn!(
                         "Calibration aborted: internal cutoff detected ({voltage:.1}V → {actual:.0}W)"
@@ -677,11 +764,21 @@ impl Controller {
         self.calibrating = false;
         self.target_power = 0.0;
 
-        if points.len() >= 2 {
+        // A sweep that broke off inside the dead band must not replace the
+        // learned curve: its flat start extrapolates to 10V for any target.
+        let useful_top = cfg.calibration.min_sweep_voltage * steps as f64 / (steps + 1) as f64;
+        let reached = points.last().is_some_and(|(v, _)| *v >= useful_top - 0.05);
+        if points.len() >= 2 && (points.len() == steps || reached) {
             self.calibration.set_calibration(&points);
             tracing::info!("Calibration completed with {} points", points.len());
         } else {
-            tracing::warn!("Calibration failed: only {} valid points", points.len());
+            self.next_sweep_ts = io.now() + SWEEP_RETRY_SECS;
+            tracing::warn!(
+                "Calibration failed after {} of {steps} steps — keeping the previous curve, \
+                 next attempt in {:.0}min",
+                points.len(),
+                SWEEP_RETRY_SECS / 60.0
+            );
         }
     }
 
@@ -1178,6 +1275,88 @@ mod tests {
         assert_eq!(ctrl.dac.current_voltage(), 0.0);
     }
 
+    #[test]
+    fn switch_off_stays_off_without_new_ha_pushes() {
+        let (mut ctrl, mut env) = make_controller();
+        set_calibration(&mut ctrl);
+        env.set_str(&ctrl.config.ha_entities.heatingrod_switch.clone(), Some("off"));
+        env.advance(3600.0); // HA only pushes changes
+        set_base_sensors(&ctrl, &mut env);
+        env.set(&ctrl.config.ha_entities.grid_power.clone(), Some(-3000.0));
+        ctrl.control_loop(&mut env, &mut no_sleep);
+        assert!(!ctrl.heating_active);
+        assert_eq!(ctrl.dac.current_voltage(), 0.0);
+    }
+
+    // ---- Calibration sweep ----
+
+    fn age_calibration(ctrl: &mut Controller) {
+        ctrl.calibration.data.last_calibration_at -= 10.0 * 86400.0;
+        assert!(ctrl.calibration.needs_recalibration());
+    }
+
+    /// Incident 20./22.12.2026: expired curve + 1–3 kW surplus → rod off.
+    #[test]
+    fn expired_calibration_heats_when_surplus_too_small_for_sweep() {
+        let (mut ctrl, mut env) = make_controller();
+        ctrl.running = true;
+        set_calibration(&mut ctrl);
+        age_calibration(&mut ctrl);
+        set_base_sensors(&ctrl, &mut env);
+        env.set(&ctrl.config.ha_entities.grid_power.clone(), Some(-2500.0));
+        ctrl.control_loop(&mut env, &mut no_sleep);
+        assert!(ctrl.heating_active);
+        assert!(ctrl.dac.current_voltage() > 0.0);
+        assert_eq!(ctrl.calibration.data.points.len(), 2);
+    }
+
+    #[test]
+    fn sweep_ignores_power_smoothed_before_it() {
+        let (mut ctrl, mut env) = make_controller();
+        ctrl.running = true;
+        ctrl.power_ewma = 5555.0;
+        set_base_sensors(&ctrl, &mut env);
+        env.set(&ctrl.config.ha_entities.heatingrod_power.clone(), Some(1500.0));
+        env.set(&ctrl.config.ha_entities.grid_power.clone(), Some(-3500.0));
+        ctrl.run_calibration(&mut env, 5000.0, &mut no_sleep);
+        assert_eq!(ctrl.calibration.data.points.len(), 6);
+        assert!(ctrl.calibration.data.points.iter().all(|p| (p.watts - 1500.0).abs() < 1e-6));
+        assert_eq!(ctrl.dac.current_voltage(), 0.0);
+    }
+
+    #[test]
+    fn sweep_aborts_on_switch_off_and_keeps_curve() {
+        let (mut ctrl, mut env) = make_controller();
+        ctrl.running = true;
+        set_calibration(&mut ctrl);
+        age_calibration(&mut ctrl);
+        set_base_sensors(&ctrl, &mut env);
+        env.set(&ctrl.config.ha_entities.grid_power.clone(), Some(-5000.0));
+        env.set_str(&ctrl.config.ha_entities.heatingrod_switch.clone(), Some("off"));
+        let mut slept = 0.0;
+        ctrl.run_calibration(&mut env, 5000.0, &mut |s| slept += s);
+        assert!(slept <= 1.0, "aborts within a second, slept {slept}");
+        assert_eq!(ctrl.dac.current_voltage(), 0.0);
+        assert!(!ctrl.heating_active);
+        assert_eq!(ctrl.calibration.data.points.len(), 2);
+        assert!(ctrl.next_sweep_ts > env.clock);
+
+        // During the pause the rod heats with the old curve, no new sweep
+        env.set_str(&ctrl.config.ha_entities.heatingrod_switch.clone(), Some("on"));
+        ctrl.control_loop(&mut env, &mut no_sleep);
+        assert!(ctrl.heating_active);
+    }
+
+    #[test]
+    fn sweep_aborts_without_rod_power() {
+        let (mut ctrl, mut env) = make_controller();
+        ctrl.running = true;
+        env.set(&ctrl.config.ha_entities.grid_power.clone(), Some(-5000.0));
+        ctrl.run_calibration(&mut env, 5000.0, &mut no_sleep);
+        assert!(!ctrl.calibration.has_calibration());
+        assert_eq!(ctrl.dac.current_voltage(), 0.0);
+    }
+
     // PathBuf import used for potential state-file tests later.
     // ---- Grid heating (Netz-Solltemperatur) ----
 
@@ -1296,6 +1475,8 @@ mod tests {
         let (mut ctrl, _env) = make_controller();
         assert_eq!(ctrl.set_grid_heat_setpoint(95.0), 70.0);
         assert_eq!(ctrl.set_grid_heat_setpoint(-5.0), 0.0);
+        ctrl.set_grid_heat_setpoint(45.0);
+        assert_eq!(ctrl.set_grid_heat_setpoint(f64::NAN), 45.0);
     }
 
     #[test]

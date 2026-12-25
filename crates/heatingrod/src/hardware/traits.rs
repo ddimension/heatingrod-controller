@@ -14,6 +14,8 @@ pub trait Dac: Send {
     fn is_responsive(&self) -> bool;
     /// CH0 → 0V, CH1 → safe voltage (fail-safe for the boiler).
     fn shutdown(&mut self);
+    /// Repeat writes that did not reach the hardware (no-op when healthy).
+    fn retry_pending(&mut self) {}
 }
 
 /// Mock DAC with Python `DACController` mock semantics: clamp to max_voltage,

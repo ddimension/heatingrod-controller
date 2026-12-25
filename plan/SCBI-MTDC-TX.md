@@ -26,3 +26,6 @@ Relay channel 2 of the kaskade ESP (HW-622, GPIO5 free): cut the SOREL's
 (canbus.rs SorelRelayLimiter) is actuator-agnostic — swap REMOTERELAY TX
 for a kaskade switch command. HA controls (input_boolean.heizung_sorel_limit,
 input_number.heizung_sorel_limit_minuten) already exist.
+
+**Status 2026-12-25: limiter stays disabled (operator decision).** The HA
+helpers have no effect, `bridge.rs` does not subscribe to them.

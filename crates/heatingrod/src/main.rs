@@ -153,6 +153,8 @@ impl BridgeIo {
             .server
             .get_ha_state(entity_id, Duration::from_secs_f64(max_age))
             .and_then(|s| s.parse::<f64>().ok())
+            // "nan" parses; every comparison with it is false → no limit trips
+            .filter(|v| v.is_finite())
     }
 }
 
@@ -646,7 +648,14 @@ fn handle_climate_command(
         tracing::warn!("Climate command for unknown key {key}");
         return;
     };
-    let stored = binding.target_temperature;
+    // The OFF echo stores 0°C as target. "Heat" without a temperature must
+    // not turn that into CH1=0V, which is the Brennersperre itself.
+    let stored = if binding.target_temperature >= 0.5 {
+        binding.target_temperature
+    } else {
+        controller.config.dac.ch1_safe_celsius
+    };
+    let target_temperature = target_temperature.filter(|t| t.is_finite());
 
     let new_ch1: Option<f64> = if mode == Some(0) {
         tracing::info!("Climate OFF: {} -> CH1=0V", binding.object_id);
@@ -866,6 +875,9 @@ fn run_controller_thread(parts: ControllerParts) {
         if now - last_watchdog >= cfg.control.watchdog_interval {
             last_watchdog = now;
 
+            // A 0V (or CH1) write that failed on the bus must still land.
+            controller.dac.retry_pending();
+
             let max_age = cfg.control.sensor_max_age_seconds;
 
             // STATUS line (60s) — ALWAYS, regardless of grid freshness, HA
@@ -924,7 +936,7 @@ fn run_controller_thread(parts: ControllerParts) {
                     format!(
                         "{:.0}°C/{}",
                         controller.grid_heat_setpoint,
-                        if controller.grid_heating { "on" } else { "off" }
+                        if controller.grid_heating && controller.heating_active { "on" } else { "off" }
                     )
                 } else {
                     "off".to_string()
@@ -1135,7 +1147,7 @@ fn run_controller_thread(parts: ControllerParts) {
                 }
                 push("overdraw_energy", controller.overdraw_energy_wh);
                 push("overdraw_energy_today", controller.overdraw_today_wh);
-                push("grid_heating", if controller.grid_heating { 1.0 } else { 0.0 });
+                push("grid_heating", if controller.grid_heating && controller.heating_active { 1.0 } else { 0.0 });
                 push("feedback_delay", controller.feedback_delay_ewma * 1000.0);
                 push("uptime", now - controller.start_time);
                 // Python `"overdraw"`: grid only while actually heating.
@@ -1627,6 +1639,41 @@ mod tests {
     fn ha_subscriber_loss_does_not_emergency() {
         assert_eq!(watchdog_ha_policy(true, 0), None);
         assert_eq!(watchdog_ha_policy(false, 0), None);
+    }
+
+    /// Seen in the journal daily (Dec 2026): HA sends set_hvac_mode(heat)
+    /// before set_temperature → CH1 went 0V/Brennersperre in between.
+    #[test]
+    fn climate_heat_without_temperature_never_blocks_boiler() {
+        use super::*;
+        use hardware::MockDac;
+
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/production.example.yaml"
+        ));
+        let config = Config::load(path).expect("example config parses");
+        let (tx, _rx) = mpsc::channel(16);
+        let (htx, _hrx) = mpsc::channel(16);
+        let bridge = Arc::new(Mutex::new(Bridge::build(&config, tx, htx).expect("bridge")));
+        let cal = CalibrationManager::new("/tmp/hr-cl-cal.json", 7, 0.3, 0.3, 10.0);
+        let safe = config.dac.ch1_safe_celsius / 10.0;
+        let mut controller = Controller::new(config, Box::new(MockDac::new(10.0)), cal, 0.0);
+        let dir = std::env::temp_dir().join(format!("hr-cl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("state.json");
+        let ksk = Arc::new(Mutex::new(KaskadeShared::default()));
+        let key = bridge.lock().unwrap().climate_keys()[0];
+
+        let mut cmd = |mode, t| {
+            handle_climate_command(&mut controller, &bridge, key, mode, t, &state_file, &ksk);
+            (controller.dac.current_voltage_ch1(), ksk.lock().unwrap().desired)
+        };
+        assert_eq!(cmd(Some(0), None), (0.0, Some(true)));
+        assert_eq!(cmd(Some(3), None), (safe, Some(false)));
+        assert_eq!(cmd(None, Some(45.0)), (4.5, Some(false)));
+        // A stored non-zero target is still honoured
+        assert_eq!(cmd(Some(3), None), (4.5, Some(false)));
     }
 
     #[test]

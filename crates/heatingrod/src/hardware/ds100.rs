@@ -344,7 +344,12 @@ impl DS100Serial {
                 return None;
             }
         };
-        if resp.len() < expect || resp[1] != 4 {
+        if resp.len() < expect || resp[1] != 4 || resp[2] as usize != count as usize * 2 {
+            return None;
+        }
+        // A corrupted frame must not become a power reading.
+        if crc16(&resp[..expect - 2]).to_le_bytes() != resp[expect - 2..expect] {
+            tracing::debug!("DS100: CRC mismatch in response to 0x{address:04X}");
             return None;
         }
         Some(
@@ -777,6 +782,17 @@ mod tests {
         // The scripted mock responds with exactly `5 + 2*count` bytes — the
         // client's read_exact(n) fails on any framing mismatch, so this
         // roundtrip validates request/response layout end-to-end.
+    }
+
+    #[test]
+    fn corrupted_response_is_rejected() {
+        let mut serial = mock_serial();
+        serial.push_response(1, 4, &[0x0000, 0x05DC]);
+        serial.responses[0][5] ^= 0x10;
+        let mut client = DS100Serial::new("/dev/null", 1, 115200, 0.5, Box::new(serial));
+        client.open(None);
+        assert!(client.read_power().is_none());
+        assert!(client.is_open(), "soft error, port stays open");
     }
 
     #[test]

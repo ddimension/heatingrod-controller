@@ -111,6 +111,9 @@ pub fn compute_object_id(name: &str) -> String {
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
 const PONG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// TCP connect + handshake; the slow ESP8266 needs up to 28s (Sep 2026).
+const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct PingMonitor {
     interval: tokio::time::Interval,
     /// Armed for PONG_DEADLINE after each ping; disarmed (far future)
@@ -212,8 +215,22 @@ impl EspHomeClient {
         ))
     }
 
-    /// Connect (initiator handshake) and send the HelloRequest.
+    /// Connect with an overall deadline: the noise handshake itself has no
+    /// timeout, so a peer that accepts TCP but never answers would block
+    /// the reconnect loop forever.
     pub async fn connect(&self) -> Result<esphome_native_api::Connection, Error> {
+        tokio::time::timeout(CONNECT_DEADLINE, self.connect_inner())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no handshake within {}s", CONNECT_DEADLINE.as_secs()),
+                )))
+            })
+    }
+
+    /// TCP connect, initiator handshake, HelloRequest.
+    async fn connect_inner(&self) -> Result<esphome_native_api::Connection, Error> {
         let target = self.resolve_target().await.map_err(Error::Io)?;
         let stream = TcpStream::connect(target).await.map_err(Error::Io)?;
         // Only cache addresses that actually worked (connect succeeded).
@@ -716,7 +733,7 @@ impl PowerloggerClient {
                         )).await;
                     }
                     Ok(ProtoMessage::SensorStateResponse(s)) => {
-                        if Some(s.key) == self.sensor_key && !s.missing_state {
+                        if Some(s.key) == self.sensor_key && !s.missing_state && s.state.is_finite() {
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64())

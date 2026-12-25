@@ -62,7 +62,8 @@ Prädiktiver Scheduler (HA PyScript) steuert Ölbrenner vorausschauend basierend
 2. Heizstab darf NUR bei PV-Überschuss laufen — einzige Ausnahme (Operator-Entscheidung
    25.10.2026): **Netz-Nachheizung**, solange `speicher_oben` unter der Netz-Solltemperatur
    liegt (Scheduler-Modus `HEIZSTAB_ONLY`, siehe unten)
-3. Bei fehlenden/veralteten Messdaten (>30s): sofort abschalten
+3. Bei fehlenden/veralteten Messdaten (>60s, `control.sensor_max_age_seconds`): sofort abschalten.
+   Nicht unter ~40s senken: ein 1-Wire-Zyklus dauert ~10s plus 10s Pause, die Tanktemperatur wird bis ~30s alt
 4. Sensor-Fault: DS100-Power null während Heizen → sofort abschalten. Tank-Temp null → nur loggen, weiter heizen (analoge Thermalsperre schützt)
 5. Bei Fehlern: Notification über HA `notify.signal_haus` senden — **derzeit auf
    keiner Seite implementiert**: Python v2 und Rust v3 loggen nur noch
@@ -133,14 +134,16 @@ grafana/                     heizung.json, sorel.json, ds100.json
 
 ### Sicherheitsmechanismen
 1. **Signal-Handler**: SIGTERM/SIGINT/SIGHUP → DAC auf 0V + graceful shutdown
-2. **HA-Disconnect**: Sofort DAC auf 0V
+2. **HA-Disconnect**: nur Warnung, Heizen läuft auf den Direktverbindungen weiter (Operator-Entscheidung
+   04.09.2026); veraltete Netz-Messdaten schalten weiterhin ab
 3. **Watchdog** (alle 10s): Prüft Sensor-Freshness, DAC auf 0V wenn Daten stale
-4. **Tank-Temp-Limit**: Speicher oben > 80°C → Heizstab aus
+4. **Tank-Temp-Limit**: Speicher oben ≥ 85°C (`control.tank_temp_limit`) → Heizstab aus
 5. **Tank-Temp-Sensor-Fault**: Sensor null → einmalige Warnung, Heizen läuft weiter (analoge Thermalsperre ~67°C schützt)
 6. **DS100-Power-Sensor-Fault**: Leistungssensor null während Heizen → sofort aus
 7. **Interne Temp-Sperre**: `power_smooth` (EWMA) <50% der erwarteten Leistung (aus Kalibrierung) bei >1V DAC für >60s → analoge Temperatursperre aktiv (~67°C), DAC auf 0V, Wiederaufnahme erst bei <60°C am Heizstab. Feedback-Korrektur und Kalibrierungs-Updates werden bei erkanntem Limiting pausiert, um Kennlinienvergiftung zu verhindern.
 8. **Luft-Erkennung**: Warmwasser-Temperatureinbruch >10°C in 5s bei laufender Pumpe → Notification (CAN-Pfad)
-9. **Manueller Schalter**: `input_boolean.heizstab_schalter` in HA → wenn off, kein Heizen
+9. **Manueller Schalter**: `input_boolean.heizstab_schalter` in HA → wenn off, kein Heizen.
+   Letzter bekannter Zustand gilt ohne Ablaufzeit (HA sendet nur Änderungen); wirkt auch im Kalibrier-Sweep
 10. **ExecStopPost**: Systemd ruft `tools/dac-safe` (CH0=0V/CH1=6V direkt per I2C) falls Prozess crasht
 11. **Netz-Nachheizung**: Number `ctrl_grid_heat_setpoint` („Heizstab Netz-Solltemperatur“,
     0 = aus, max `control.grid_heat_max_setpoint` 70°C, persistent in `state.json`).
@@ -192,7 +195,11 @@ Python v2 nutzt weiterhin libowcapi):
 ## Kalibrierung (Hybrid)
 
 - **Erststart**: Schnellkalibrierung (6 Stufen à 30s) bei >2kW Überschuss
-- **Messwert**: `power_smooth` (EWMA) statt DS100-Momentanwert (Burst-Artefakte)
+- **Messwert (laufend)**: `power_smooth` (EWMA) statt DS100-Momentanwert (Burst-Artefakte)
+- **Zu wenig Überschuss für einen Sweep** blockiert das Heizen nicht: Weiterheizen mit alter Kennlinie
+  (Vorfall 20./22.12.2026: Kennlinie >7 Tage alt → Heizstab blieb bei 1–3 kW Überschuss aus)
+- **Sweep**: Messwert = Mittel der zweiten Stufenhälfte; Schalter, Netz, Tank-Limit und DS100 werden
+  sekündlich geprüft. Früher Abbruch → alte Kennlinie bleibt, nächster Versuch nach 10 min
 - **Totband-Schutz**: Sweep-Abbruch wenn `max_voltage < calibration.min_sweep_voltage`
   (4,0V ≈ 3kW); 0W oberhalb 2,0V wird NICHT gelernt (Limiter/Fehler, keine Kennlinieneigenschaft)
 - **Cutoff-Erkennung**: nur ab ≥3V (vorher 1V → false positives)
@@ -210,17 +217,29 @@ Python v2 nutzt weiterhin libowcapi):
 
 ## ProControl CH1 & Kaskadeneingang
 
+- **I2C-Fehler**: Reinit stellt beide DAC-Kanäle wieder her; nicht bestätigte Writes (v.a. 0V)
+  wiederholt der Watchdog alle 10s, CH0 kommt dabei immer mit 0V zurück
+- **Climate „heat“ ohne Temperatur** nach OFF → CH1 = `ch1_safe_celsius`, nie 0V
 - **CH1-Persistenz**: `state.json` (neben `calibration.json`) speichert DAC CH1
   (0-10V = 0-100°C HK1-Sollwert); Restore beim Start, Push an HA nach Bridge-Start.
   Außerdem: Netz-Solltemperatur und Netzbezugszähler des Heizstabs
   (`ctrl_overdraw_energy` gesamt, `ctrl_overdraw_energy_today` mit Reset um Mitternacht
   Ortszeit; Wh, `min(Netzbezug, Heizstableistung)` integriert) — gespeichert alle 5 min,
-  beim Tageswechsel und beim Shutdown; Schreiben atomar (tmp + rename)
+  beim Tageswechsel und beim Shutdown; Schreiben atomar (tmp + rename).
+  Zeitzone des Pi: `Europe/Berlin` (seit 25.12.2026, vorher Europe/London); nach einer Änderung
+  den Dienst neu starten
 - **Kaskade (Brennersperre)**: ESP8266-Relais steuert KN/KL (230V) —
   `esp-heizung-ksk.kalnet.hooya.de:6053`, Noise-Key in Config.
   CH1 < 0,05V → Switch ON (gesperrt); CH1 > 0 → OFF (frei).
   Consistency-Check alle 10s im Watchdog. CH1=6V ist der Shutdown-Safe-Wert — **nie 0V**
   (0V nur via Climate-OFF), weil 0V den Brenner sperren würde.
+
+## SOREL-Pumpenlimiter (deaktiviert)
+
+- Bleibt aus (Operator-Entscheidung 25.12.2026): `sorel_limit.enabled: false`, STATUS zeigt `srl=off`
+- Die HA-Helfer `input_boolean.heizung_sorel_limit` / `input_number.heizung_sorel_limit_minuten` sind
+  **wirkungslos**: `bridge.rs` abonniert sie nicht. Ein Abonnement allein hilft nicht, der MTDCv5 lässt
+  sich per CAN nicht steuern (Fallback über ein Relais: `plan/SCBI-MTDC-TX.md`)
 
 ## Logging
 
@@ -232,7 +251,7 @@ Python v2 nutzt weiterhin libowcapi):
   `STATUS | state | grid=XW(pl|ha) pv=XW rod=XW/X°C tank=X°C dac=XV/X% delay=Xms gh=XX°C/on|off gkwh=heute/gesamt | hapi= pl=ok,msgs=N,intv=Xs ds100=V,Hz,mbus=N,Ne cbus=ok,pkts=N,errs=N 1wir=N/Ne,cyc=N,Nms idac= pc1=X°C ksk=`
 - **Watchdog** arbeitet bei `subscribers==0` weiter (Direktverbindungen liefern die
   Daten) — nur Warnung, kein Emergency (anders als Python v2, dessen Sensoren durch HA kamen)
-- **Clients** (kaskade/powerlogger): alle 15s PingRequest, Pong-Deadline 10s →
+- **Clients** (kaskade/powerlogger): alle 20s PingRequest, Pong-Deadline 90s, Verbindungsaufbau max. 60s →
   Forced Reconnect; RTT-Log
 - **LogForwardLayer**: Events des `heatingrod`-Modulbaums an ESPHome-Log-Subscriber
   (Python `_ESPHomeLogHandler`-Parität); Third-Party-Crates werden NICHT weitergeleitet
@@ -246,7 +265,7 @@ journalctl -u heatingrod-controller-v3 -p warning # nur Warnungen
 
 ```bash
 # Dev-Maschine: Rust stable (rust-toolchain.toml), zig 0.14.1 in ~/.local/opt
-cargo test --workspace                     # 194 Tests
+cargo test --workspace                     # 206 Tests (3 davon ignored)
 
 # Release für den Pi (aarch64, statisch musl):
 cargo zigbuild --release --target aarch64-unknown-linux-musl -p heatingrod
@@ -321,3 +340,9 @@ PyScript: climate.set_temperature(..., temperature=60)
   Feed-CI **nicht** gebaut (rust/host aus Quellen, ~35–45 GB) — lokal testen:
   im Feed-Checkout, `cd ~/projects/ddimension-openwrt-repo &&
   RELEASES=snapshot ARCHS=x86_64 PACKAGES=heatingrod scripts/local-build.sh`.
+
+## Credentials via sesa
+
+- SSH auf den Pi (`root@heizung.kalnet.hooya.de`) läuft über sesa (`ssh_exec`/`ssh_copy`), nicht direkt
+  per ssh/scp/rsync. Es werden keine Vault-Items oder Umgebungsvariablen benötigt.
+- `.sesa/` nie committen (steht in `.gitignore`).
