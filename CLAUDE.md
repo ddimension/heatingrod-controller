@@ -56,6 +56,7 @@ Prädiktiver Scheduler (HA PyScript) steuert Ölbrenner vorausschauend basierend
 ### Infrastruktur
 - **Home Assistant:** http://homeassistant.kalnet.hooya.de:8123
 - **Grafana:** InfluxDB-basierte Dashboards (grafana/: heizung.json, sorel.json, ds100.json)
+  - **Veraltet seit 2026-12-25:** InfluxDB ist durch VictoriaMetrics (http://10.0.251.14:8428) ersetzt. Gültig sind die Dashboards in `~/projects/proxmox-talos-opentofu-v2/kubernetes/grafana-dashboards/` (gleiche Dateinamen).
 
 ## Sicherheitsregeln (KRITISCH)
 1. DAC MUSS bei Programmende/Fehler/Disconnect auf 0V gesetzt werden
