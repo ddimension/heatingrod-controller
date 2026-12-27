@@ -234,6 +234,11 @@ Python v2 nutzt weiterhin libowcapi):
   CH1 < 0,05V → Switch ON (gesperrt); CH1 > 0 → OFF (frei).
   Consistency-Check alle 10s im Watchdog. CH1=6V ist der Shutdown-Safe-Wert — **nie 0V**
   (0V nur via Climate-OFF), weil 0V den Brenner sperren würde.
+- **WLAN des Kaskaden-ESP** (`ec:fa:bc:6e:fd:31`, 192.168.204.144): hängt an `ap-av-grwz` (~−98 dBm). Am `dsl-modem`
+  verlor es 25–45 % der Pings (Ursache ungeklärt, AP seit 26.12.2026 aus). Bei `kaskade: ping RTT high` oder
+  Abbrüchen zuerst in apman den AP prüfen. `power_save_mode: none` ist auf ESP8266 schon Standard
+- **Offen**: Verdrahtung an der Anlage prüfen. `docs/Pro Condens 3/Systemanalyse.md` sagt „ESP stromlos = Kessel
+  gesperrt“, der Controller geht vom Gegenteil aus (Relais aus = Brenner frei)
 
 ## SOREL-Pumpenlimiter (deaktiviert)
 
@@ -326,6 +331,11 @@ PyScript: climate.set_temperature(..., temperature=60)
 - **Service-Ebene Par 1-74** dokumentiert (Service Manual S.5-12); Par 69-72: Sichern/Wiederherstellen
 - **Integrationswege:** 0-10V HK1-Sollwert (DAC CH1), Kaskadeneingang (Relais), SD-Karten-Logging
 - **Herstellerebene:** separates Passwort (nicht 1503), Reverse-Engineering TODO
+
+## Wiki
+
+Seite „Heizungssteuerung“ (http://app1.kalnet.hooya.de/mediawiki/), Quelle `~/projects/infrastructure/doc/src/12-heizung.txt`,
+Ablauf in der dortigen `CLAUDE.md`. Bei Änderungen an Betrieb, Zugang oder Anbindung mitpflegen.
 
 ## Verhältnis zum alten Repo
 
